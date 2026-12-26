@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WAV Squeeze</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f5f2;--panel:#fff;--ink:#17211c;--dim:#5a675f;--line:#cfd7d1;--go:#0b6b4b;--on-go:#fff;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#111613;--panel:#1a211d;--ink:#e8efea;--dim:#9daba2;--line:#35403a;--go:#5fd0a2;--on-go:#08251a;--bad:#ff9a91}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:640px;margin:0 auto;padding:32px 16px 64px}
+h1{font-size:28px;line-height:1.2;margin:0 0 4px}
+p{margin:0}.dim{color:var(--dim);font-size:14px}
+#drop{display:block;margin:16px 0;padding:36px 16px;text-align:center;border:2px dashed var(--line);border-radius:12px;background:var(--panel);cursor:pointer}
+#drop.over,#drop:hover,#drop:focus-within{border-color:var(--go)}
+#drop b{display:block;font-size:18px}
+#pick{position:absolute;opacity:0;width:1px;height:1px}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+select,button{font:inherit;min-height:44px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:0 14px}
+button{cursor:pointer}button:disabled{opacity:.5;cursor:default}
+button.main{background:var(--go);color:var(--on-go);border-color:var(--go);font-weight:600}
+:focus-visible{outline:2px solid var(--go);outline-offset:2px}
+#total{margin:24px 0 12px;font-weight:600}
+ul{list-style:none;margin:0;padding:0}
+li{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line);min-height:68px}
+li>div{min-width:0;flex:1}
+li>.links{flex:none;display:flex;gap:12px;align-items:center}
+.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bad{color:var(--bad)}
+li a{color:var(--go);font-weight:600;padding:10px 0}
+progress{width:100%;height:6px;accent-color:var(--go);display:block;margin-top:4px}
+</style>
+</head>
+<body>
+<main>
+  <h1>WAV Squeeze</h1>
+  <p class="dim">Turns WAV files into much smaller MP3s or M4As. Your files stay on this device.</p>
+
+  <div class="row" style="margin-top:24px">
+    <label for="format">Format</label>
+    <select id="format">
+      <option value="mp3">MP3</option>
+      <option value="m4a">M4A</option>
+    </select>
+    <label for="quality">Quality</label>
+    <select id="quality">
+      <option value="256">Best (256 kbps)</option>
+      <option value="192" selected>High (192 kbps)</option>
+      <option value="128">Smaller (128 kbps)</option>
+      <option value="64">Smallest, for speech (64 kbps)</option>
+    </select>
+  </div>
+
+  <label id="drop"><input id="pick" type="file" multiple accept=".wav,.wave,audio/wav,audio/x-wav,audio/wave">
+    <b>Choose WAV files</b><span class="dim">or drop files and folders here</span></label>
+
+  <p id="total" role="status"></p>
+  <div class="row" id="actions" hidden>
+    <button class="main" id="shareAll" disabled hidden>Share all</button>
+    <button class="main" id="all" disabled>Download all</button>
+    <button id="clear">Clear list</button>
+  </div>
+  <p id="problem" class="bad" role="alert"></p>
+  <ul id="list" style="margin-top:16px"></ul>
+</main>
+<script src="ffmpeg.js"></script>
+<script type="module">
+// Output bitrate never exceeds this share of the WAV's own bitrate, so even
+// low-quality WAVs shrink to under a third.
+const MAX_SHARE = 0.28;
+const TYPES = { mp3: "audio/mpeg", m4a: "audio/mp4" };
+// MP3 only allows these bitrates (kbps): one set for 32 kHz and up, others below.
+const MP3_RATES = {
+  full: [320, 256, 224, 192, 160, 128, 112, 96, 80, 64, 56, 48, 40, 32],
+  half: [160, 144, 128, 112, 96, 80, 64, 56, 48, 40, 32, 24, 16, 8],
+  low: [64, 56, 48, 40, 32, 24, 16, 8],
+};
+
+const $ = (id) => document.getElementById(id);
+const url = (name) => new URL(name, document.baseURI).href;
+const isWav = (f) => /\.wave?$/i.test(f.name);
+let jobs = [];
+let running = false;
+let engine = null;
+let current = null;
+let skipped = 0;
+
+const size = (n) =>
+  n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1e3)) + " KB";
+
+/* ---------- audio engine ---------- */
+
+async function loadWasm() {
+  const res = await fetch(url("ffmpeg-core.bin"));
+  if (!res.ok) throw new Error("Couldn't load the converter. Reload the page to try again.");
+  const blob = await res.blob();
+  const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+  // ffmpeg-core.bin is gzipped to fit GitHub's 25 MB web upload limit.
+  const gz = head[0] === 0x1f && head[1] === 0x8b;
+  const body = gz ? blob.stream().pipeThrough(new DecompressionStream("gzip")) : blob.stream();
+  const bytes = await new Response(body).arrayBuffer();
+  return URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+}
+
+let wasmURL;
+async function getEngine() {
+  if (engine) return engine;
+  wasmURL ??= await loadWasm();
+  const ff = new FFmpegWASM.FFmpeg();
+  ff.on("progress", ({ progress }) => {
+    if (current?.bar) current.bar.value = Math.min(1, Math.max(0, progress));
+  });
+  await ff.load({ coreURL: url("ffmpeg-core.js"), wasmURL });
+  await ff.createDir("/in");
+  return (engine = ff);
+}
+
+function dropEngine() {
+  engine?.terminate();
+  engine = null;
+}
+
+// Walks the WAV's chunks to its "fmt " header, without reading the whole file.
+async function readFormat(file) {
+  const view = async (at, len) => new DataView(await file.slice(at, at + len).arrayBuffer());
+  const tag = (v, at) => String.fromCharCode(...new Uint8Array(v.buffer, at, 4));
+  const riff = await view(0, 12);
+  if (riff.byteLength < 12 || !["RIFF", "RF64"].includes(tag(riff, 0)) || tag(riff, 8) !== "WAVE")
+    throw new Error("Not a valid WAV file");
+  for (let at = 12; at + 8 <= file.size; ) {
+    const h = await view(at, 24);
+    const len = h.getUint32(4, true);
+    if (tag(h, 0) === "fmt " && h.byteLength >= 24) {
+      const channels = h.getUint16(10, true);
+      const bitrate = h.getUint32(16, true) * 8;
+      const rate = h.getUint32(12, true);
+      if (channels && bitrate) return { channels, bitrate, rate };
+      break;
+    }
+    at += 8 + len + (len % 2);
+  }
+  throw new Error("Couldn't read this WAV's header");
+}
+
+async function convert(job, kbps) {
+  const { channels, bitrate, rate } = await readFormat(job.file);
+  const mp3 = job.format === "mp3";
+  const outChannels = mp3 ? Math.min(2, channels) : channels; // MP3 is stereo at most
+  let target = Math.floor(Math.min(kbps * 500 * outChannels, bitrate * MAX_SHARE));
+  if (mp3) {
+    const rates = MP3_RATES[rate >= 32000 ? "full" : rate >= 16000 ? "half" : "low"];
+    target = (rates.find((k) => k * 1000 <= target) ?? rates.at(-1)) * 1000;
+  }
+  const out = "out." + job.format;
+  const ff = await getEngine();
+  // Mounted, not copied, so big WAVs aren't loaded into memory.
+  await ff.mount("WORKERFS", { blobs: [{ name: "in.wav", data: job.file }] }, "/in");
+  const code = await ff.exec([
+    "-i", "/in/in.wav", "-map", "0:a:0", "-b:a", String(target),
+    ...(mp3 ? ["-c:a", "libmp3lame", "-ac", String(outChannels)] : ["-c:a", "aac", "-movflags", "+faststart"]),
+    "-y", out,
+  ]);
+  if (code !== 0) throw new Error("Couldn't convert this file");
+  const data = await ff.readFile(out);
+  await ff.deleteFile(out);
+  await ff.unmount("/in");
+  return new Blob([data], { type: TYPES[job.format] });
+}
+
+/* ---------- queue ---------- */
+
+async function run() {
+  if (running) return;
+  running = true;
+  let job;
+  while ((job = jobs.find((j) => j.state === "waiting"))) {
+    current = job;
+    job.state = "working";
+    draw(job);
+    try {
+      const out = await convert(job, Number($("quality").value));
+      if (job.state === "gone") continue;
+      job.out = out;
+      job.link = URL.createObjectURL(out);
+      job.state = "done";
+    } catch (e) {
+      dropEngine(); // start the next file with a clean engine
+      if (job.state === "gone") continue;
+      job.state = "failed";
+      job.error = e?.message || "Couldn't convert this file";
+    }
+    draw(job);
+    summary();
+  }
+  current = null;
+  running = false;
+  summary();
+}
+
+function add(files) {
+  const wavs = files.filter(isWav);
+  const format = $("format").value;
+  const taken = new Set(jobs.map((j) => j.name.toLowerCase()));
+  for (const file of wavs) {
+    const base = file.name.replace(/\.wave?$/i, "");
+    let name = `${base}.${format}`;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base} (${n}).${format}`;
+    taken.add(name.toLowerCase());
+    const job = { file, name, format, state: "waiting", el: document.createElement("li") };
+    jobs.push(job);
+    $("list").append(job.el);
+    draw(job);
+  }
+  skipped += files.length - wavs.length;
+  summary();
+  run();
+}
+
+/* ---------- sharing ---------- */
+
+const asFile = (job) => new File([job.out], job.name, { type: job.out.type });
+const canShare = !!navigator.canShare?.({ files: [new File(["x"], "x.mp3", { type: "audio/mpeg" })] });
+const phone = matchMedia("(pointer: coarse)").matches;
+
+async function share(list) {
+  $("problem").textContent = "";
+  try {
+    await navigator.share({ files: list.map(asFile) });
+  } catch (e) {
+    if (e.name === "AbortError") return; // closed by the person
+    $("problem").textContent =
+      list.length > 1 ? "Couldn't share them all together. Try sharing one at a time." : "Couldn't share that file. Try Download instead.";
+  }
+}
+
+/* ---------- page ---------- */
+
+function draw(job) {
+  const info = document.createElement("div");
+  const name = document.createElement("div");
+  name.className = "name";
+  name.textContent = job.name;
+  name.title = job.name;
+  const note = document.createElement("div");
+  note.className = "dim";
+  info.append(name, note);
+  job.el.replaceChildren(info);
+  if (job.state === "waiting") note.textContent = `${size(job.file.size)}, waiting`;
+  if (job.state === "working") {
+    note.textContent = `${size(job.file.size)}, converting`;
+    job.bar = document.createElement("progress");
+    job.bar.setAttribute("aria-label", `Converting ${job.name}`);
+    info.append(job.bar);
+  }
+  if (job.state === "failed") {
+    note.classList.add("bad");
+    note.textContent = job.error;
+  }
+  if (job.state === "done") {
+    const pct = Math.round((job.out.size / job.file.size) * 100);
+    note.textContent = `${size(job.file.size)} → ${size(job.out.size)} (${pct}% of original)`;
+    const a = document.createElement("a");
+    a.href = job.link;
+    a.download = job.name;
+    a.textContent = "Download";
+    a.setAttribute("aria-label", `Download ${job.name}`);
+    const links = document.createElement("div");
+    links.className = "links";
+    links.append(a);
+    if (canShare) {
+      const b = document.createElement("button");
+      b.className = "main";
+      b.textContent = "Share";
+      b.setAttribute("aria-label", `Share ${job.name}`);
+      b.addEventListener("click", () => share([job]));
+      links.append(b);
+    }
+    job.el.append(links);
+  }
+}
+
+function summary() {
+  const done = jobs.filter((j) => j.state === "done");
+  const was = done.reduce((n, j) => n + j.file.size, 0);
+  const now = done.reduce((n, j) => n + j.out.size, 0);
+  const parts = [];
+  if (jobs.length) parts.push(`${done.length} of ${jobs.length} done`);
+  if (done.length) parts.push(`${size(was)} → ${size(now)} (${Math.round((now / was) * 100)}% of original)`);
+  const failed = jobs.filter((j) => j.state === "failed").length;
+  if (failed) parts.push(`${failed} failed`);
+  if (skipped) parts.push(`${skipped} skipped (not WAV)`);
+  $("total").textContent = parts.join(" · ");
+  $("actions").hidden = !jobs.length;
+  $("all").disabled = $("shareAll").disabled = running || !done.length;
+}
+
+async function dropped(items) {
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) out.push(await new Promise((ok, no) => entry.file(ok, no)));
+    else {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+        if (!batch.length) break;
+        for (const e of batch) await walk(e);
+      }
+    }
+  };
+  // Entries must all be taken before the first await, or the browser clears them.
+  const entries = [...items].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+  for (const e of entries) await walk(e);
+  return out;
+}
+
+// Remember the last settings used on this device.
+for (const id of ["format", "quality"]) {
+  try {
+    const saved = localStorage.getItem(id);
+    if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
+  } catch {}
+  $(id).addEventListener("change", () => {
+    try { localStorage.setItem(id, $(id).value); } catch {}
+  });
+}
+
+$("pick").addEventListener("change", (e) => {
+  add([...e.target.files]);
+  e.target.value = "";
+});
+addEventListener("dragover", (e) => { e.preventDefault(); $("drop").classList.add("over"); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("drop").classList.remove("over"); });
+addEventListener("drop", async (e) => {
+  e.preventDefault();
+  $("drop").classList.remove("over");
+  add(await dropped(e.dataTransfer.items));
+});
+
+$("all").addEventListener("click", async () => {
+  const btn = $("all");
+  const done = jobs.filter((j) => j.state === "done");
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    for (const j of done) {
+      const a = Object.assign(document.createElement("a"), { href: j.link, download: j.name });
+      a.click();
+      await new Promise((ok) => setTimeout(ok, 400));
+    }
+  } finally {
+    btn.textContent = "Download all";
+    summary();
+  }
+});
+
+$("shareAll").addEventListener("click", () => share(jobs.filter((j) => j.state === "done")));
+// Phones often block several downloads at once; the share sheet can save them all.
+$("shareAll").hidden = !(canShare && phone);
+$("all").hidden = canShare && phone;
+
+$("clear").addEventListener("click", () => {
+  $("problem").textContent = "";
+  for (const j of jobs) {
+    if (j.link) URL.revokeObjectURL(j.link);
+    j.state = "gone";
+  }
+  // The file being converted finishes in the background and is then discarded.
+  jobs = [];
+  skipped = 0;
+  $("list").replaceChildren();
+  summary();
+});
+</script>
+</body>
+</html>
